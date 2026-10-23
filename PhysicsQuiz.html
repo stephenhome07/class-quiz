@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>V4.25 Physics Quiz Analyzer</title>
+    <title>V4.26 Physics Quiz Analyzer</title>
     
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -9250,12 +9250,13 @@ const AITrainingCenterPanel = ({ studentId, scoreKey, studentCohort, scores, exa
         return isNaN(n) ? 0 : Math.min(n, qMax);
     }, []);
 
-    // 動態計算所選項目的弱點與建議難度
+    // 動態計算所選項目的弱點、其他考點與建議難度
     const getStats = React.useCallback(() => {
         let items = [];
         let totalEarned = 0;
         let totalMax = 0;
-        let weaknessesSet = new Set();
+        // label -> { isWeak: boolean }
+        const pointsMap = {};
         
         const qMaps = typeof window !== 'undefined' ? (window.QUIZ_MAPS || {}) : {};
         const eMaps = typeof window !== 'undefined' ? (window.EXAM_MAPS || {}) : {};
@@ -9277,13 +9278,11 @@ const AITrainingCenterPanel = ({ studentId, scoreKey, studentCohort, scores, exa
             if (subTab === 'homework' && map.cohort && studentCohort && map.cohort !== studentCohort) return;
 
             const record = currentScores[id];
-            const ansBag = (subTab === 'homework')
-                ? (record?.scores || record || {})
-                : (record || {});
             
             let itemEarned = 0;
             let itemMax = 0;
             let answeredCount = 0;
+            const isSelected = !!(selections[subTab]?.includes(id));
             
             map.questions.forEach(q => {
                 const raw = (subTab === 'homework')
@@ -9305,12 +9304,16 @@ const AITrainingCenterPanel = ({ studentId, scoreKey, studentCohort, scores, exa
                 }
                 itemEarned += (isNaN(qScore) ? 0 : qScore);
 
-                // 如果該項目被勾選，則納入弱點計算（只針對有作答且低分的題）
-                if (selections[subTab]?.includes(id) && hasAns) {
-                    totalEarned += (isNaN(qScore) ? 0 : qScore);
-                    totalMax += qMax;
-                    if (qMax > 0 && qScore / qMax <= 0.5 && q.topicDesc) {
-                        weaknessesSet.add(`[${q.topicId || '綜合'}] ${q.topicDesc}`);
+                // 勾選項目：收集考點；得分 ≤50% 標為弱點
+                if (isSelected && q.topicDesc) {
+                    const label = `[${q.topicId || '綜合'}] ${q.topicDesc}`;
+                    if (!pointsMap[label]) pointsMap[label] = { isWeak: false };
+                    if (hasAns) {
+                        totalEarned += (isNaN(qScore) ? 0 : qScore);
+                        totalMax += qMax;
+                        if (qMax > 0 && qScore / qMax <= 0.5) {
+                            pointsMap[label].isWeak = true;
+                        }
                     }
                 }
             });
@@ -9328,28 +9331,48 @@ const AITrainingCenterPanel = ({ studentId, scoreKey, studentCohort, scores, exa
             });
         });
 
+        const weaknesses = Object.keys(pointsMap).filter(k => pointsMap[k].isWeak).sort();
+        const otherPoints = Object.keys(pointsMap).filter(k => !pointsMap[k].isWeak).sort();
+
         return { 
             items: items.sort((a,b) => b.pct - a.pct), 
-            weaknesses: Array.from(weaknessesSet), 
+            weaknesses,
+            otherPoints,
             totalPct: totalMax > 0 ? totalEarned / totalMax : 0 
         };
     }, [subTab, selections, sk, studentCohort, scores, examScores, homeworkScores, pastpaperScores, homeworkMaps, pastpaperMaps, getPastpaperQScore, scoreOneQuestion]);
 
-    const { items, weaknesses, totalPct } = getStats();
+    const { items, weaknesses, otherPoints, totalPct } = getStats();
 
-    // Step 2：弱點多選（預設全選；可取消全選）
-    const [selectedWeaknesses, setSelectedWeaknesses] = React.useState([]);
-    const weaknessesKey = React.useMemo(() => (weaknesses || []).join('||'), [weaknesses]);
+    // Step 2：弱點預設全選；其他考點預設不選（方便高分同學自行勾選溫習）
+    const [selectedPoints, setSelectedPoints] = React.useState([]);
+    const pointsSyncKey = React.useMemo(
+        () => `W:${(weaknesses || []).join('||')}||O:${(otherPoints || []).join('||')}`,
+        [weaknesses, otherPoints]
+    );
     React.useEffect(() => {
-        // 當萃取到的弱點清單改變時，預設全選
-        setSelectedWeaknesses([...(weaknesses || [])]);
-    }, [weaknessesKey]);
+        // 弱點清單變動時：只預選弱點，不預選其他考點
+        setSelectedPoints([...(weaknesses || [])]);
+    }, [pointsSyncKey]);
 
-    const toggleWeakness = (w) => {
-        setSelectedWeaknesses(prev => prev.includes(w) ? prev.filter(x => x !== w) : [...prev, w]);
+    const togglePoint = (p) => {
+        setSelectedPoints(prev => prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p]);
     };
-    const selectAllWeaknesses = () => setSelectedWeaknesses([...(weaknesses || [])]);
-    const clearAllWeaknesses = () => setSelectedWeaknesses([]);
+    const selectAllWeaknesses = () => {
+        setSelectedPoints(prev => {
+            const set = new Set(prev);
+            (weaknesses || []).forEach(w => set.add(w));
+            return Array.from(set);
+        });
+    };
+    const selectAllOtherPoints = () => {
+        setSelectedPoints(prev => {
+            const set = new Set(prev);
+            (otherPoints || []).forEach(w => set.add(w));
+            return Array.from(set);
+        });
+    };
+    const clearAllPoints = () => setSelectedPoints([]);
     
     // 計算自動建議難度
     let suggestedDiff = '中 (Medium)';
@@ -9363,17 +9386,27 @@ const AITrainingCenterPanel = ({ studentId, scoreKey, studentCohort, scores, exa
         }
 
         let diffText = config.difficulty === 'auto' ? suggestedDiff : config.difficulty;
-        const chosenWeak = selectedWeaknesses.filter(w => (weaknesses || []).includes(w));
+        const allAllowed = new Set([...(weaknesses || []), ...(otherPoints || [])]);
+        const chosen = selectedPoints.filter(w => allAllowed.has(w));
+        const chosenWeak = chosen.filter(w => (weaknesses || []).includes(w));
+        const chosenOther = chosen.filter(w => (otherPoints || []).includes(w));
 
-        const weaknessText = chosenWeak.length > 0
-            ? `特別是以下幾個我得分不到一半的核心概念（弱點）：\n${chosenWeak.map(w => `- ${w}`).join('\n')}\n\n請務必針對這些錯因設計陷阱題。`
-            : `我希望全面複習該範圍的核心概念。`;
+        let focusText = '';
+        if (chosenWeak.length > 0 && chosenOther.length > 0) {
+            focusText = `特別針對以下弱點加強：\n${chosenWeak.map(w => `- ${w}`).join('\n')}\n\n同時請一併覆蓋以下考點（溫習／鞏固）：\n${chosenOther.map(w => `- ${w}`).join('\n')}\n\n請務必針對弱點設計陷阱題，並用其餘考點出適度鞏固題。`;
+        } else if (chosenWeak.length > 0) {
+            focusText = `特別是以下幾個我得分不到一半的核心概念（弱點）：\n${chosenWeak.map(w => `- ${w}`).join('\n')}\n\n請務必針對這些錯因設計陷阱題。`;
+        } else if (chosenOther.length > 0) {
+            focusText = `我希望溫習／鞏固以下考點（目前表現尚可，但仍想加強）：\n${chosenOther.map(w => `- ${w}`).join('\n')}\n\n請圍繞這些考點出有挑戰性的練習題。`;
+        } else {
+            focusText = `我希望全面複習該範圍的核心概念。`;
+        }
 
         const syllabus = typeof getSyllabusTableText === 'function' ? getSyllabusTableText() : '';
         const prompt = `我是一名準備應考「${config.syllabus}」的學生。
 請使用「${config.language}」與我進行一對一的針對性特訓。
 
-我最近在學校的測考中表現不理想，${weaknessText}
+${focusText}
 
 【課程大綱參考】
 ${syllabus}
@@ -9446,41 +9479,64 @@ ${syllabus}
 
                     {/* 2. 弱點與參數設定 (左右排版) */}
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
-                        {/* 左：萃取弱點（可多選，預設全選） */}
+                        {/* 左：弱點（預設全選）+ 其他考點（預設不選） */}
                         <div>
                             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                                 <label className="text-sm font-black text-slate-800 flex items-center gap-2">
                                     <span className="bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded text-xs">Step 2</span>
-                                    系統自動萃取弱點（可多選）：
+                                    考點選擇（可多選）：
                                 </label>
-                                {weaknesses.length > 0 && (
-                                    <div className="flex items-center gap-2 text-[11px] font-bold">
-                                        <span className="text-slate-400">{selectedWeaknesses.length}/{weaknesses.length} 已選</span>
-                                        <button type="button" onClick={selectAllWeaknesses} className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-100 hover:bg-indigo-100">全選</button>
-                                        <button type="button" onClick={clearAllWeaknesses} className="px-2 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200">取消全選</button>
-                                    </div>
-                                )}
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                                    <span className="text-slate-400">已選 {selectedPoints.length}</span>
+                                    <button type="button" onClick={selectAllWeaknesses} className="px-2 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-100 hover:bg-rose-100">全選弱點</button>
+                                    <button type="button" onClick={selectAllOtherPoints} className="px-2 py-1 rounded-lg bg-sky-50 text-sky-700 border border-sky-100 hover:bg-sky-100">全選其他</button>
+                                    <button type="button" onClick={clearAllPoints} className="px-2 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200">清空</button>
+                                </div>
                             </div>
-                            <div className="bg-slate-900 text-emerald-400 font-mono text-xs p-3 rounded-xl h-[200px] overflow-y-auto custom-scrollbar leading-relaxed">
+                            <div className="bg-slate-900 text-emerald-400 font-mono text-xs p-3 rounded-xl h-[280px] overflow-y-auto custom-scrollbar leading-relaxed space-y-3">
                                 {(!selections[subTab] || selections[subTab].length === 0) ? (
                                     <span className="text-slate-500">// 請先在上方選擇至少一個項目...</span>
-                                ) : weaknesses.length === 0 ? (
-                                    <span className="text-emerald-500">// 太強了！在你選定的範圍內，目前沒有得分低於 50% 的概念弱點。</span>
                                 ) : (
-                                    weaknesses.map((w, idx) => {
-                                        const checked = selectedWeaknesses.includes(w);
-                                        return (
-                                            <label key={idx} className={`mb-1.5 flex items-start gap-2 cursor-pointer rounded-lg px-2 py-1.5 transition ${checked ? 'bg-white/10' : 'opacity-50 hover:opacity-80'}`}>
-                                                <input
-                                                    type="checkbox"
-                                                    className="mt-0.5 accent-emerald-400 shrink-0"
-                                                    checked={checked}
-                                                    onChange={() => toggleWeakness(w)}
-                                                />
-                                                <span className="break-words">{w}</span>
-                                            </label>
-                                        );
-                                    })
+                                    <>
+                                        {/* 弱點區：預設勾選 */}
+                                        <div>
+                                            <div className="text-[10px] font-black tracking-wider text-rose-300 mb-1.5 sticky top-0 bg-slate-900/95 py-0.5">
+                                                ⚠️ 弱點（得分 ≤ 50%）· 預設已選 · {weaknesses.length} 項
+                                            </div>
+                                            {weaknesses.length === 0 ? (
+                                                <div className="text-emerald-500/90 px-2 py-1">// 太強了！此範圍暫無低於 50% 的弱點。可在下方勾選其他考點溫習。</div>
+                                            ) : (
+                                                weaknesses.map((w, idx) => {
+                                                    const checked = selectedPoints.includes(w);
+                                                    return (
+                                                        <label key={`w-${idx}`} className={`mb-1 flex items-start gap-2 cursor-pointer rounded-lg px-2 py-1.5 transition ${checked ? 'bg-rose-500/15' : 'opacity-50 hover:opacity-80'}`}>
+                                                            <input type="checkbox" className="mt-0.5 accent-rose-400 shrink-0" checked={checked} onChange={() => togglePoint(w)} />
+                                                            <span className="break-words text-rose-100">{w}</span>
+                                                        </label>
+                                                    );
+                                                })
+                                            )}
+                                        </div>
+                                        {/* 其他考點：預設不選 */}
+                                        <div>
+                                            <div className="text-[10px] font-black tracking-wider text-sky-300 mb-1.5 sticky top-0 bg-slate-900/95 py-0.5 border-t border-slate-700 pt-2">
+                                                📘 其他考點（可溫習）· 預設不選 · {(otherPoints || []).length} 項
+                                            </div>
+                                            {(otherPoints || []).length === 0 ? (
+                                                <div className="text-slate-500 px-2 py-1">// 暫無其他考點可顯示</div>
+                                            ) : (
+                                                otherPoints.map((w, idx) => {
+                                                    const checked = selectedPoints.includes(w);
+                                                    return (
+                                                        <label key={`o-${idx}`} className={`mb-1 flex items-start gap-2 cursor-pointer rounded-lg px-2 py-1.5 transition ${checked ? 'bg-sky-500/15' : 'opacity-55 hover:opacity-90'}`}>
+                                                            <input type="checkbox" className="mt-0.5 accent-sky-400 shrink-0" checked={checked} onChange={() => togglePoint(w)} />
+                                                            <span className="break-words text-sky-100/90">{w}</span>
+                                                        </label>
+                                                    );
+                                                })
+                                            )}
+                                        </div>
+                                    </>
                                 )}
                             </div>
                         </div>
